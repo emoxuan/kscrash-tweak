@@ -4,7 +4,7 @@ $out = $in | git credential fill 2>$null
 $tok = ($out -split "`n" | Where-Object { $_ -match "^password=" }) -replace "^password=", ""
 $h = @{ Authorization = "token $tok"; "User-Agent" = "dsh"; "Accept" = "application/vnd.github+json" }
 $repo = "emoxuan/kscrash-tweak"
-$sha = "f2ba4f8"
+$sha = "656aa4e"
 $deadline = (Get-Date).AddHours(1)
 $tries = 0
 while ((Get-Date) -lt $deadline -and $tries -lt 12) {

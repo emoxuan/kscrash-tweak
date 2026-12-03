@@ -1,0 +1,14 @@
+# 本地下载的产物
+dist/
+*.dylib
+*.ipa
+
+# 构建产物
+build/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+
+.DS_Store
+Thumbs.db
+_*.ps1
