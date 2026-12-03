@@ -1,0 +1,164 @@
+name: Build dylib
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'project.yml'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: 显示环境
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: 准备 XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: 生成工程
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          xcodebuild -list -project KSCrashTweak.xcodeproj
+
+      # KSCrash 走 SPM。显式解析一次，放在编译前：
+      # 首次要拉整个 repo，失败时错误信息清楚得多。
+      - name: 解析 SPM 依赖
+        run: |
+          set -euo pipefail
+          xcodebuild -project KSCrashTweak.xcodeproj \
+                     -scheme KSCrashTweak \
+                     -resolvePackageDependencies
+
+      - name: 编译 dylib
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/build.log"
+          set +e
+          xcodebuild \
+            -project KSCrashTweak.xcodeproj \
+            -scheme KSCrashTweak \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build 2>&1 | tee "$LOG"
+          RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$RC" -ne 0 ]; then
+            echo "=========== 编译失败 ==========="
+            grep -E "error:" "$LOG" | head -20 | while IFS= read -r line; do
+              echo "::error::$(echo "$line" | sed 's/^ *//')"
+            done
+            grep -n -E "error:" "$LOG" | head -3 | while IFS=: read -r ln rest; do
+              sed -n "$((ln>6?ln-6:1)),$((ln+6))p" "$LOG"
+            done
+            exit 1
+          fi
+
+      - name: 校验产物
+        run: |
+          set -euo pipefail
+
+          SRC="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos"
+          echo "--- 产物目录 ---"
+          ls -la "$SRC"
+
+          DYLIB="$SRC/KSCrashTweak.dylib"
+          [ -f "$DYLIB" ] || { echo "::error::没找到 KSCrashTweak.dylib"; exit 1; }
+
+          echo "--- file ---"
+          file "$DYLIB"
+          echo "--- 大小 ---"
+          ls -lh "$DYLIB"
+
+          echo "--- 架构（必须是 arm64）---"
+          lipo -info "$DYLIB"
+
+          echo "--- 是否动态库（filetype 应为 6）---"
+          xxd -l 16 "$DYLIB"
+
+          echo "--- 依赖的系统库 ---"
+          otool -L "$DYLIB"
+
+          echo "--- 关键符号（证明 KSCrash 编进去了）---"
+          nm -gU "$DYLIB" 2>/dev/null | grep -i kscrash | head -10 || \
+            echo "（符号被 strip，看字符串）"
+          strings "$DYLIB" | grep -i "KSCrash" | head -5 || true
+
+          echo "--- 入口符号（constructor 在，说明插件能自动加载）---"
+          otool -s __TEXT __init_offsets "$DYLIB" 2>/dev/null | head -5 || \
+            echo "（没有 __init_offsets，但 constructor 可能在 mod_init_func）"
+          otool -s __DATA __mod_init_func "$DYLIB" 2>/dev/null | head -5 || true
+
+          echo "--- 打包 ---"
+          SHA_SHORT=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          OUT="KSCrashTweak-${SHA_SHORT}.dylib"
+          cp "$DYLIB" "$OUT"
+          echo "DYLIB=$OUT" >> "$GITHUB_ENV"
+          echo "TAG=build-${SHA_SHORT}" >> "$GITHUB_ENV"
+          ls -lh "$OUT"
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.DYLIB }}
+          path: ${{ env.DYLIB }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          # 必须显式指定，否则 tag 打在主分支当前 HEAD 而不是本次构建的提交
+          target_commitish: ${{ github.sha }}
+          name: ${{ env.TAG }}
+          files: ${{ env.DYLIB }}
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+          body: |
+            ## KSCrashTweak
+
+            给任意 App 注入的崩溃日志插件。用 **TrollFools / TrollStore** 注入，不改原 App、不改 IPA。
+
+            ### 功能
+            - 基于 KSCrash 2.6 的崩溃捕获（信号 / Mach 异常 / C++ / ObjC 异常）
+            - 完整线程栈、寄存器、故障地址
+            - 浮动按钮入口，不遮挡宿主 UI
+            - 报告集中存到 `/var/mobile/Documents/KSCrashTweak/reports`
+            - 支持导出（单份 / 全部打包成一个 txt）
+
+            ### 注入
+            用 TrollFools 选这个 .dylib，勾选目标 App，注入即可。
+
+            ### 报告位置
+            - 有 no-sandbox（TrollStore 装的 App）：`/var/mobile/Documents/KSCrashTweak/`
+            - 没有（App Store 装的）：自动退回该 App 自己的 Documents
+
+            同一目录下还有 `tweak.log`，记录插件自己的运行线索。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

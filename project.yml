@@ -1,0 +1,46 @@
+name: KSCrashTweak
+options:
+  bundleIdPrefix: com.emoxuan
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+# KSCrash 走 SPM。只取 Recording（含 RecordingCore + Core 依赖），
+# 这是采集 + 落盘的最小集合。
+# 不取 Reporting / Filters / Sinks（那些是往服务器上传的，用不到）。
+packages:
+  KSCrash:
+    url: https://github.com/kstenerud/KSCrash
+    from: "2.6.1"
+
+settings:
+  base:
+    # 不签名：TrollFools / TrollStore 注入时由注入工具处理
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+    SWIFT_VERSION: "5.0"
+
+targets:
+  KSCrashTweak:
+    # library.dynamic 产出 .dylib，正是 TrollFools 需要的形态，
+    # 不需要再套一层 framework。
+    type: library.dynamic
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: src
+    dependencies:
+      - package: KSCrash
+        product: Recording
+    settings:
+      base:
+        PRODUCT_NAME: KSCrashTweak
+        PRODUCT_BUNDLE_IDENTIFIER: com.emoxuan.kscrashtweak
+        # dylib 里不要有 LC_ID_DYLIB 里的绝对路径，注入后才好加载
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        # 关掉 bitcode（TrollStore 环境不需要）
+        ENABLE_BITCODE: "NO"
+        # KSCrash 是 C++（KSCrashMonitor_CPPException.cpp），必须连 libc++
+        OTHER_LDFLAGS: "$(inherited) -lc++ -lz"
