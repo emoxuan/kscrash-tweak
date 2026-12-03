@@ -1,0 +1,14 @@
+fix: 重写 KTReporter.m 时漏了 KSCrash 的 import 块
+
+错误：
+  KTReporter.m:53:5: error: use of undeclared identifier 'KSCrashConfiguration'
+  use of undeclared identifier 'KSCrashMonitorTypeSignal'
+  ...
+
+原因：
+  上一版我把整个文件重写了一遍（加 KTReportInfo + termination 解析），
+  但只保留了 KTReporter.h / KTLog.h 两行 import，
+  忘了 KSCrash 那段 #if __has_include 的头文件引入。
+
+教训：整文件重写时，开头那段条件编译的 import 最容易漏 ——
+  它不在逻辑里，读代码时容易一眼扫过去。

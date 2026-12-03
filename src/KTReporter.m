@@ -1,6 +1,19 @@
 #import "KTReporter.h"
 #import "KTLog.h"
 
+// KSCrash 的引入方式要兼容两种情况：
+//   1. SPM 依赖 —— 头文件在模块映射里，用 <KSCrashRecording/...>
+//   2. 万一是 framework —— @import 更稳
+// 用 __has_include 判断，两种都能编。
+#if __has_include(<KSCrashRecording/KSCrash.h>)
+#import <KSCrashRecording/KSCrash.h>
+#import <KSCrashRecording/KSCrashConfiguration.h>
+#import <KSCrashRecording/KSCrashReportStore.h>
+#import <KSCrashRecording/KSCrashReport.h>
+#else
+@import KSCrashRecording;
+#endif
+
 @implementation KTReportInfo
 
 - (NSString *)summaryText {
