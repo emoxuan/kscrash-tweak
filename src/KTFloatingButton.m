@@ -9,43 +9,41 @@
 ///   加到宿主 window 上会被宿主的 view 层级影响（有的 App 会重排 subview），
 ///   也不能保证在最上层。用一个独立的 UIWindow 最稳。
 ///
-/// 关键：这个 window 设 hidden = NO 但 userInteractionEnabled 只在自己身上，
-/// 且 windowLevel 高于宿主，所以球永远可见、可点，且不挡宿主其他控件。
+/// **关键：这个 window 必须只在自己那颗球上接收触摸，其余一律透传。**
+/// 上一版这里是错的 —— `pointInside` 返回 YES 的范围包含了整块 root view，
+/// 于是整块屏幕的触摸都被这个透明 window 吃掉，宿主 App 收不到。
+/// 表现就是用户说的「点啥也点不了，反而微信本身在动」
+/// （微信在动是因为它自己还在响应别的手势/动画，但 taps 全被截了）。
 @interface KTFloatingWindow : UIWindow
+@property (nonatomic, weak) UIView *hitTarget;
 @end
 
 @implementation KTFloatingWindow
-- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    // 只有球本身接收触摸，其余区域透传给宿主 App
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    // 直接在这里判定，**不用 pointInside**。
     //
-    // 注意：球挂在 rootViewController.view 上，不是 window 的直接 subview，
-    // 所以要递归找。直接遍历 self.subviews 会漏掉它 —— 表现为球点不动。
-    UIView *hit = [self hitTestSubview:self.rootViewController.view
-                                point:[self convertPoint:point
-                                                   toView:self.rootViewController.view]];
+    // pointInside 只能回答「整块区域要不要」，粒度太粗；
+    // 我们要的是「只有球这一块要」，所以必须重写 hitTest 本身：
+    //   命中球 → 返回球（这个 window 接管）
+    //   没命中 → 返回 nil（这个 window 完全不参与，事件落到宿主 window）
+    UIView *target = self.hitTarget;
+    if (!target || target.hidden || target.alpha < 0.01) return nil;
+    if (!target.window) return nil;
 
-    // 命中按钮（或按钮的子视图）才接管；命中空白区就透传
-    return hit != nil && hit != self.rootViewController.view;
-}
-
-- (UIView *)hitTestSubview:(UIView *)root point:(CGPoint)point {
-    if (!root || root.hidden || !root.userInteractionEnabled) return nil;
-    for (UIView *sub in [root.subviews reverseObjectEnumerator]) {
-        if (!sub.userInteractionEnabled || sub.hidden || sub.alpha < 0.01) continue;
-        CGPoint p = [root convertPoint:point toView:sub];
-        if (CGRectContainsPoint(sub.bounds, p)) {
-            return sub;
-        }
+    CGPoint p = [target convertPoint:point fromView:self];
+    if (CGRectContainsPoint(target.bounds, p)) {
+        return target;
     }
     return nil;
 }
+
 @end
 
 @implementation KTFloatingButton {
     BOOL _installed;
     KTFloatingWindow *_win;
     UIButton *_button;
-    UIPanGestureRecognizer *_pan;
 }
 
 + (instancetype)shared {
@@ -63,7 +61,6 @@
 
     UIWindowScene *scene = hostWindow.windowScene;
     if (!scene) {
-        // 老系统或特殊宿主：没有 scene 就退回加 subview
         [self installAsSubviewOfWindow:hostWindow];
         return;
     }
@@ -73,10 +70,13 @@
 
     KTFloatingWindow *w = [[KTFloatingWindow alloc] initWithWindowScene:scene];
     w.frame = hostWindow.bounds;
-    w.windowLevel = UIWindowLevelAlert + 1;
+    // 比宿主高一层就够。不用 Alert+1，避免盖住系统的弹窗/键盘
+    w.windowLevel = UIWindowLevelNormal + 1;
     w.backgroundColor = UIColor.clearColor;
     w.rootViewController = [UIViewController new];
     w.rootViewController.view.backgroundColor = UIColor.clearColor;
+    // root view 自己不能截触摸
+    w.rootViewController.view.userInteractionEnabled = YES;
 
     CGRect frame = CGRectMake(
         w.bounds.size.width - size - margin,
@@ -98,23 +98,21 @@
 
     [b addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
 
-    // 拖拽用 pan，比 TouchDragInside 稳（后者在快速移动时会丢）
     UIPanGestureRecognizer *pan =
         [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panned:)];
     [b addGestureRecognizer:pan];
-    _pan = pan;
 
     [w.rootViewController.view addSubview:b];
+    w.hitTarget = b;      // 告诉 window「只有这颗球归我管」
 
     w.hidden = NO;
     _win = w;
     _button = b;
 
-    [[KTLog shared] log:@"悬浮球已装上（独立 window，%.0fx%.0f）",
+    [[KTLog shared] log:@"悬浮球已装上（独立 window %.0fx%.0f，仅球接收触摸）",
      w.bounds.size.width, w.bounds.size.height];
 }
 
-/// 没有 windowScene 时的退路：直接加到宿主 window
 - (void)installAsSubviewOfWindow:(UIWindow *)hostWindow {
     CGFloat size = 46;
     CGFloat margin = 12;
@@ -136,7 +134,6 @@
     UIPanGestureRecognizer *pan =
         [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panned:)];
     [b addGestureRecognizer:pan];
-    _pan = pan;
 
     [hostWindow addSubview:b];
     _button = b;
@@ -151,7 +148,6 @@
     CGPoint t = [g translationInView:sv];
     CGPoint c = CGPointMake(_button.center.x + t.x, _button.center.y + t.y);
 
-    // 限制在可拖范围内，避免拖出屏幕后找不回来
     CGFloat half = _button.bounds.size.width / 2;
     CGFloat minX = half + 4, maxX = sv.bounds.size.width - half - 4;
     CGFloat minY = half + 40, maxY = sv.bounds.size.height - half - 40;
@@ -163,34 +159,85 @@
 }
 
 - (void)tapped {
-    UIViewController *top = [self topMostViewController];
-    if (!top) {
-        [[KTLog shared] warn:@"找不到可呈现的 VC"];
-        return;
+    // 往上钻到「能 present 的那个 VC」
+    //
+    // 上一版从 _win.rootViewController 起找，那是**我们自己的**空 VC，
+    // 它下面没有任何 presentedViewController，于是 present 请求落在
+    // 一个已经承载着独立 window 的 VC 上 —— iOS 会报
+    //   "Attempt to present ... on ... whose view is not in the window hierarchy"
+    // 或者干脆静默失败，看起来就是「点了没反应」。
+    //
+    // 正确做法：从宿主 App 真正在最前面的 VC 往上 present。
+    UIViewController *host = [self hostTopViewController];
+    if (!host) {
+        [[KTLog shared] warn:@"找不到宿主 VC，改用自有 window 呈现"];
+        host = _win.rootViewController;
     }
+    if (!host) return;
 
     KTCrashListVC *vc = [KTCrashListVC new];
+
+    // 列表呈现时把自己的 window 藏起来：
+    //   1. 球不会浮在模态视图上面遮住内容
+    //   2. 更重要的是 —— 我们那个 window 的 hitTest 只放行球，
+    //      但它依然在宿主 window 之上。iOS 的模态呈现会把新 window 压到
+    //      我们的 windowLevel 之下（Normal+1），如果宿主 window 不是 key，
+    //      模态视图的触摸可能被我们的 window 干扰。
+    //      藏起来最干净。
+    _win.hidden = YES;
+
+    vc.onClose = ^{
+        // 关掉列表后把球放回来
+        self->_win.hidden = NO;
+    };
+
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
 
-    // iPad 上 pageSheet 比 fullScreen 更自然，也不遮挡宿主状态栏
+    // iPhone 用 pageSheet 够用；iPad 会自动变成卡片
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
 
-    [top presentViewController:nav animated:YES completion:nil];
+    if (!host.view.window) {
+        [[KTLog shared] warn:@"宿主 view 不在 window 层级，退回自有 window"];
+        host = _win.rootViewController;
+        _win.hidden = NO;   // 退回自有 window 时不能藏着
+    }
+
+    [[KTLog shared] log:@"呈现报告列表（由 %@ 发起）", NSStringFromClass(host.class)];
+
+    [host presentViewController:nav animated:YES completion:^{
+        [[KTLog shared] log:@"报告列表已呈现"];
+    }];
 }
 
-- (UIViewController *)topMostViewController {
-    // 优先从自己的 window 的 root 找，避免拿到宿主弹窗里的 VC
-    UIViewController *root = _win.rootViewController ?: UIApplication.sharedApplication.keyWindow.rootViewController;
-    if (!root) return nil;
+/// 宿主 App 真正在最前面的 VC
+- (UIViewController *)hostTopViewController {
+    // 遍历所有 window，跳过我们自己那个，取 level 最高且可见的
+    UIWindow *candidate = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w == _win) continue;
+            if (w.hidden || w.alpha < 0.01) continue;
+            if (w.bounds.size.width < 1) continue;
+            if (!candidate || w.windowLevel >= candidate.windowLevel) {
+                candidate = w;
+            }
+        }
+    }
+    if (!candidate) candidate = UIApplication.sharedApplication.keyWindow;
 
-    UIViewController *vc = root;
+    UIViewController *vc = candidate.rootViewController;
+    if (!vc) return nil;
+
     while (vc.presentedViewController) vc = vc.presentedViewController;
 
     if ([vc isKindOfClass:UINavigationController.class]) {
-        return [(UINavigationController *)vc topViewController];
+        UIViewController *top = [(UINavigationController *)vc topViewController];
+        if (top) return top;
     }
     if ([vc isKindOfClass:UITabBarController.class]) {
-        return [(UITabBarController *)vc selectedViewController] ?: vc;
+        UIViewController *sel = [(UITabBarController *)vc selectedViewController];
+        if (sel) return sel;
     }
     return vc;
 }

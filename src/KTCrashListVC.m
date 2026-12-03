@@ -27,7 +27,15 @@
 }
 
 - (void)close {
-    [self dismissViewControllerAnimated:YES completion:nil];
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (self.onClose) self.onClose();
+    }];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // 下滑关闭（interactive dismiss）不走 close:，这里兜住
+    if (self.isBeingDismissed && self.onClose) self.onClose();
 }
 
 - (void)reload {
