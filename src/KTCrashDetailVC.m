@@ -24,6 +24,11 @@
 
     // 如果是 termination 报告，正文后面追加内存曲线 ——
     // 报告本身只有「内存超限被杀」一句话，看不出涨到多少。
+    //
+    // ⚠️ 必须用 linesBeforeLastCrash:，不是 recentLines:
+    //    recentLines 读的是**本次启动**的采样（刚启动的空进程 3~16 MB），
+    //    而这里要看的是上次死之前那个涨到 2 GB 的进程。
+    //    踩过一回：报告里的曲线全是 3 MB、16 MB，看着像没跑到 4K 图那步。
     NSString *full = _body;
     if ([_body containsString:@"\"termination\""] ||
         [_body containsString:@"\"memory_termination\""]) {
@@ -32,7 +37,7 @@
                 @"===== 崩溃前内存曲线（插件记录）=====\n"
                 @"时间用相对秒，footprint 是 phys_footprint（jetsam 按这个判）\n\n"
                 @"%@\n",
-                _body, [[KTMemory shared] recentLines:60]];
+                _body, [[KTMemory shared] linesBeforeLastCrash:80]];
     }
 
     // 单个 UITextView 承载全文，不用 UITableView 每行一个 cell。

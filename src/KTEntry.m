@@ -34,24 +34,28 @@ static void KTInstallCrashReporter(void) {
 
         [[KTReporter shared] installIfNeeded];
 
-        // 内存心跳
-        //
-        // 为什么必须有：被 jetsam 杀掉时，KSCrash 只给「上次是怎么死的」，
-        // 报告里没有任何实际内存数据（进程被 SIGKILL 时什么都来不及写）。
-        // 想在报告里看到「涨到多少崩的」，只能靠活着的时候记曲线。
-        [[KTMemory shared] start];
-
         if ([KTReporter shared].crashedLastLaunch) {
             [[KTLog shared] warn:@"上次运行崩溃了，现有 %lu 份报告",
              (unsigned long)[[KTReporter shared] reportPaths].count];
         }
 
-        // 上次是内存相关终止 → 把当前内存曲线留一份快照
+        // ⚠️ 顺序很重要：**先保存崩溃前快照，再启动心跳**
+        //
+        // 反过来（先 start 再 preserve）会有两个问题：
+        //   1. timer 是 DISPATCH_TIME_NOW，可能立刻写进一条新采样，
+        //      于是快照里混进本次运行的数据
+        //   2. preserveForCurrentRun 会把 memory.csv 清空重新开始，
+        //      如果心跳已经写了，清掉的就是刚写的东西
+        //
+        // 上次是内存相关终止 → 把崩溃前那次运行的曲线留一份
         NSString *term = [[KTReporter shared] previousTerminationText];
         if ([term containsString:@"内存"]) {
             [[KTMemory shared] preserveForCurrentRun];
             [[KTLog shared] warn:@"上次是「%@」，已保存崩溃前内存曲线", term];
         }
+
+        // 现在才起心跳（此刻 memory.csv 是干净的空文件）
+        [[KTMemory shared] start];
 
         if (![term isEqualToString:@"正常退出"] && ![term hasPrefix:@"未知"]) {
             [[KTLog shared] warn:@"上次终止原因: %@", term];

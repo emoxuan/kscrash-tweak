@@ -42,8 +42,16 @@
 /// 上次内存相关终止前保存的快照（可能为 nil）
 - (NSString *)preservedPathForLastCrash;
 
-/// 最后的 N 行，给 UI / 导出用
+/// 本次运行的最近 N 行，给 UI 看实时曲线用
 - (NSString *)recentLines:(NSInteger)count;
+
+/// **上次崩溃前那次运行**的曲线，给 termination 报告用
+///
+/// 为什么不能用 recentLines：
+///   recentLines 优先读内存缓冲，那是**本次启动**的采样。
+///   而 termination 报告要看的是上次死之前的数据。
+///   这个方法读 memory-before-*.csv。
+- (NSString *)linesBeforeLastCrash:(NSInteger)count;
 
 /// 保存本轮快照（下次启动前若被内存杀掉，这份数据还在）
 - (void)preserveForCurrentRun;
