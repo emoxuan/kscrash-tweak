@@ -5,6 +5,7 @@
 #import "KTLog.h"
 #import "KTReporter.h"
 #import "KTFloatingButton.h"
+#import "KTMemory.h"
 
 /// 插件入口
 ///
@@ -33,14 +34,45 @@ static void KTInstallCrashReporter(void) {
 
         [[KTReporter shared] installIfNeeded];
 
+        // 内存心跳
+        //
+        // 为什么必须有：被 jetsam 杀掉时，KSCrash 只给「上次是怎么死的」，
+        // 报告里没有任何实际内存数据（进程被 SIGKILL 时什么都来不及写）。
+        // 想在报告里看到「涨到多少崩的」，只能靠活着的时候记曲线。
+        [[KTMemory shared] start];
+
         if ([KTReporter shared].crashedLastLaunch) {
             [[KTLog shared] warn:@"上次运行崩溃了，现有 %lu 份报告",
              (unsigned long)[[KTReporter shared] reportPaths].count];
         }
+
+        // 上次是内存相关终止 → 把当前内存曲线留一份快照
         NSString *term = [[KTReporter shared] previousTerminationText];
+        if ([term containsString:@"内存"]) {
+            [[KTMemory shared] preserveForCurrentRun];
+            [[KTLog shared] warn:@"上次是「%@」，已保存崩溃前内存曲线", term];
+        }
+
         if (![term isEqualToString:@"正常退出"] && ![term hasPrefix:@"未知"]) {
             [[KTLog shared] warn:@"上次终止原因: %@", term];
         }
+
+        // 前后台切换：后台不记（被回收跟内存曲线无关，记了是噪音）
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *n) {
+            [[KTMemory shared] start];
+        }];
+
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationWillResignActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *n) {
+            [[KTMemory shared] stop];
+        }];
     } @catch (NSException *e) {
         // 连日志都可能失败时不能再抛
         NSLog(@"[KSCrashTweak] 安装异常: %@", e.reason);

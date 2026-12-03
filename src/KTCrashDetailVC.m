@@ -1,4 +1,5 @@
 #import "KTCrashDetailVC.h"
+#import "KTMemory.h"
 
 @implementation KTCrashDetailVC {
     NSString *_body;
@@ -20,6 +21,19 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
+
+    // 如果是 termination 报告，正文后面追加内存曲线 ——
+    // 报告本身只有「内存超限被杀」一句话，看不出涨到多少。
+    NSString *full = _body;
+    if ([_body containsString:@"\"termination\""] ||
+        [_body containsString:@"\"memory_termination\""]) {
+        full = [NSString stringWithFormat:
+                @"%@\n\n"
+                @"===== 崩溃前内存曲线（插件记录）=====\n"
+                @"时间用相对秒，footprint 是 phys_footprint（jetsam 按这个判）\n\n"
+                @"%@\n",
+                _body, [[KTMemory shared] recentLines:60]];
+    }
 
     // 单个 UITextView 承载全文，不用 UITableView 每行一个 cell。
     // 报告动辄几千行，每行一个 cell 在 iPad 上会一次性布局太多行，
@@ -43,7 +57,7 @@
     // TextKit 会拿去做布局乘法，溢出成 inf 后崩在系统内部。
     _tv.textContainer.size = CGSizeMake(200000, 0);
 
-    _tv.text = _body;
+    _tv.text = full;
     [self.view addSubview:_tv];
 
     self.navigationItem.rightBarButtonItem =
@@ -53,8 +67,12 @@
 }
 
 - (void)share {
+    // 导出当前显示的完整文本（含追加的内存曲线），
+    // 不是原始 _body —— 否则用户导出去还是看不到崩溃前内存涨到多少
+    NSString *text = _tv.text ?: _body;
+
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:_filename];
-    [_body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
     UIActivityViewController *ac =
         [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]]

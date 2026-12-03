@@ -1,0 +1,48 @@
+feat: 加内存心跳，termination 报告里能看出涨到多少崩的
+
+用户给了真实的 termination 报告，内容是这样：
+
+  {"report":{"monitor_id":"Termination",...},
+   "crash":{"error":{"type":"termination",
+                     "termination_reason":"memory_limit",
+                     "signal":{"name":"SIGKILL","signal":9,"code":0}}}}
+
+解析完全正确（列表会显示「内存超限被杀 · 无栈（系统终止）」），
+但这份报告**几乎没有可用信息** —— 只有「被内存杀了」这一句。
+
+不是 bug。KSCrash 的 KSCrashMonitor_Termination.m 里 injectReport()
+只赋两个顶层键：report 和 crash。因为进程被 SIGKILL 时什么都来不及写，
+这份报告是下次启动补的，天然拿不到任何运行时数据。
+
+想让它有用，只能**活着的时候**把内存曲线记下来。
+
+新增 KTMemory：
+
+  +currentFootprintMB
+    用 task_vm_info 的 **phys_footprint**，不是 resident_size。
+    jetsam 按 phys_footprint 判；resident 会明显偏低
+    （实测一个解码 4K 图的 App，resident 900MB 时
+     phys_footprint 已经 1.6GB，早超限了）。
+
+  +availableMB
+    用 os_proc_available_memory()（iOS 13+）。
+    这是系统直接告诉你「还能涨多少」，比自己算准。
+
+  start / stop
+    2 秒一次，只在前台记。后台被回收跟内存曲线无关，记了是噪音。
+    每 10 个点（约 20s）刷一次盘，减少 IO。
+
+  preserveForCurrentRun
+    启动时如果上次是内存相关终止，把 memory.csv 另存一份
+    memory-before-<ts>.csv —— 下次还能看到那次崩溃前的曲线。
+
+KTCrashDetailVC
+  打开 termination 报告时，正文后面自动追加最后 60 个内存采样点。
+  导出也用追加后的完整文本，不是原始 _body（否则导出去还是看不到）。
+
+KTEntry
+  constructor 里起心跳；前后台切换时 start / stop。
+
+内存数据落盘：<storage>/memory.csv，格式 sec,footprint_mb,available_mb
+用相对秒而不是绝对时间 —— 崩溃那一刻的绝对时间不重要，
+「涨到多少崩的」才是要看的。
