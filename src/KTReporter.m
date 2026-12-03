@@ -1,17 +1,19 @@
 #import "KTReporter.h"
+#import "KTLog.h"
 
-// KSCrash 的引入方式要兼容两种情况：
-//   1. SPM 依赖 —— 头文件在模块映射里，用 <KSCrashRecording/...>
-//   2. 万一是 framework —— @import 更稳
-// 用 __has_include 判断，两种都能编。
-#if __has_include(<KSCrashRecording/KSCrash.h>)
-#import <KSCrashRecording/KSCrash.h>
-#import <KSCrashRecording/KSCrashConfiguration.h>
-#import <KSCrashRecording/KSCrashReportStore.h>
-#import <KSCrashRecording/KSCrashReport.h>
-#else
-@import KSCrashRecording;
-#endif
+@implementation KTReportInfo
+
+- (NSString *)summaryText {
+    if (self.isTermination) {
+        return [NSString stringWithFormat:@"%@ · 无栈（系统终止）", self.reasonText];
+    }
+    if (self.signal.length) {
+        return [NSString stringWithFormat:@"%@ · %@", self.signal, self.typeText];
+    }
+    return self.typeText;
+}
+
+@end
 
 @implementation KTReporter {
     BOOL _installed;
@@ -50,12 +52,31 @@
 
     KSCrashConfiguration *cfg = [KSCrashConfiguration new];
 
-    // 只要这四类。不开 CPU / 磁盘 / 启动时间那些周期采样的监控 ——
-    // 注入到别人的 App 里，要尽量减少副作用。
+    // 监控类型
+    //
+    // 前四个捕获「进程自己崩」：信号 / Mach 异常 / C++ / ObjC 异常。
+    //
+    // **第五个 Termination 必须要** —— 它负责「进程被系统杀掉」这一类：
+    //   内存超限 (jetsam) / 内存压力 / 过热 / CPU 超限 / 电量过低 / 不明原因
+    //
+    // 这类终止**进程自己感知不到**（SIGKILL 拦不住），KSCrash 的做法是：
+    //   运行中把状态写进 run context
+    //   → 下次启动时 notifyPostSystemEnable 读上一次的 context
+    //   → 判定是哪种 termination → 补写一份**合成报告**
+    //     （error.type = termination，signal 标成合成的 SIGKILL）
+    //
+    // 不开它的话，内存被杀就只在 previousTerminationReason 里留个原因，
+    // **一份 .ips 都不会有**。实测踩过：
+    //   用 60 张 4K 图把 App 撑爆，重开后只有 tweak.log 写了「内存压力被杀」，
+    //   报告列表是空的。
+    //
+    // 不开 Resource（1<<12）—— 那个是周期采样内存/CPU/热量的快照，
+    // 注入到别人 App 里没必要。Termination 只在启动时判一次，开销可忽略。
     cfg.monitors = KSCrashMonitorTypeSignal
                  | KSCrashMonitorTypeMachException
                  | KSCrashMonitorTypeCPPException
-                 | KSCrashMonitorTypeNSException;
+                 | KSCrashMonitorTypeNSException
+                 | KSCrashMonitorTypeTermination;
 
     // 报告里带上宿主 App 的身份，一份目录里混着多个 App 的崩溃时能区分
     NSString *hostName = [NSBundle mainBundle].infoDictionary[@"CFBundleName"] ?: @"?";
@@ -89,6 +110,7 @@
     if (_installed) {
         [[KTLog shared] log:@"KSCrash 已安装，报告目录 %@", [self reportDir]];
         [[KTLog shared] log:@"宿主: %@ %@ (%@)", hostName, hostVer, hostBid];
+        [[KTLog shared] log:@"监控: signal/mach/cpp/ns/termination"];
     } else {
         _installError = _installError ?: err.localizedDescription ?: @"未知原因";
         [[KTLog shared] error:@"KSCrash 安装失败: %@", _installError];
@@ -125,6 +147,91 @@
                                                error:nil];
     return s ?: @"（读取失败）";
 }
+
+// MARK: - 报告元信息
+
+- (KTReportInfo *)infoForReportAtPath:(NSString *)path {
+    KTReportInfo *info = [KTReportInfo new];
+    info.path = path;
+
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    info.size = [attrs fileSize];
+    info.date = attrs.fileModificationDate;
+
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return info;
+
+    // .ips = 第一行元数据 JSON + 正文 JSON
+    // 只解析前 64 KB，头部信息足够
+    NSUInteger len = MIN(data.length, 64 * 1024);
+    NSString *head = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, len)]
+                                           encoding:NSUTF8StringEncoding];
+    if (!head) return info;
+
+    NSArray *lines = [head componentsSeparatedByString:@"\n"];
+    NSMutableString *json = [NSMutableString string];
+    for (NSString *l in lines) {
+        [json appendString:l];
+        // 拼到能解析为止（.ips 的正文是一整行，可能被截断）
+        NSData *d = [json dataUsingEncoding:NSUTF8StringEncoding];
+        id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        if ([obj isKindOfClass:NSDictionary.class]) {
+            [self extract:info from:(NSDictionary *)obj];
+            break;
+        }
+        [json appendString:@"\n"];
+        if (json.length > 60000) break;
+    }
+
+    return info;
+}
+
+- (void)extract:(KTReportInfo *)info from:(NSDictionary *)dict {
+    NSDictionary *crash = dict[@"crash"];
+    NSDictionary *error = crash[@"error"];
+    if (![error isKindOfClass:NSDictionary.class]) return;
+
+    NSString *type = error[@"type"];
+    if ([type isKindOfClass:NSString.class]) info.typeText = type;
+
+    id sig = error[@"signal"];
+    if ([sig isKindOfClass:NSDictionary.class]) {
+        NSString *n = ((NSDictionary *)sig)[@"name"];
+        if ([n isKindOfClass:NSString.class]) info.signal = n;
+    } else if ([sig isKindOfClass:NSString.class]) {
+        info.signal = (NSString *)sig;
+    }
+
+    // termination 报告：error.type == "termination"
+    // 它是**下次启动时合成的** —— 进程被 SIGKILL 时自己来不及写东西。
+    // 所以没有线程栈，只有终止原因。
+    if ([info.typeText.lowercaseString isEqualToString:@"termination"]) {
+        info.isTermination = YES;
+        id reason = error[@"termination_reason"] ?: error[@"reason"];
+        if ([reason isKindOfClass:NSString.class]) {
+            info.reasonText = [self humanTermination:(NSString *)reason];
+        } else {
+            info.reasonText = @"被系统终止";
+        }
+    }
+}
+
+- (NSString *)humanTermination:(NSString *)raw {
+    NSString *r = raw.lowercaseString;
+    if ([r containsString:@"memorylimit"] || [r containsString:@"memory_limit"]) {
+        return @"内存超限被杀";
+    }
+    if ([r containsString:@"memorypressure"] || [r containsString:@"memory_pressure"]) {
+        return @"内存压力被杀";
+    }
+    if ([r containsString:@"thermal"]) return @"过热被杀";
+    if ([r containsString:@"cpu"])     return @"CPU 超限被杀";
+    if ([r containsString:@"battery"]) return @"电量过低";
+    if ([r containsString:@"unexplained"]) return @"不明原因终止";
+    return raw;
+}
+
+// MARK: - 状态
 
 - (BOOL)crashedLastLaunch {
     return _installed && [KSCrash sharedInstance].crashedLastLaunch;

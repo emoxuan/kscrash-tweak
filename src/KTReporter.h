@@ -1,6 +1,38 @@
 #import <Foundation/Foundation.h>
 #import "KTLog.h"
 
+/// 一份崩溃报告的元信息
+///
+/// 为什么要单独解析：
+///   列表上要显示「什么类型崩的」。KSCrash 的 .ips 第一行是元数据 JSON、
+///   后面是正文 JSON，直接在列表里对每个文件跑两次 JSONSerialization 太浪费。
+///   这里只读前 64 KB，并只取需要的几个字段。
+@interface KTReportInfo : NSObject
+
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, assign) unsigned long long size;
+@property (nonatomic, strong) NSDate *date;
+
+/// crash.error.type，比如 EXC_BAD_ACCESS / EXC_CRASH / termination
+@property (nonatomic, copy) NSString *typeText;
+
+/// 信号名，比如 SIGSEGV / SIGKILL
+@property (nonatomic, copy) NSString *signal;
+
+/// 是不是「系统终止」类报告（内存被杀等）
+///
+/// 这类报告是**下次启动时补写的**，没有线程栈 —— 列表上要标出来，
+/// 否则用户会以为报告坏了。
+@property (nonatomic, assign) BOOL isTermination;
+
+/// 终止原因（人话），仅 isTermination 时有值
+@property (nonatomic, copy) NSString *reasonText;
+
+/// 列表副标题用的单行摘要
+@property (nonatomic, readonly) NSString *summaryText;
+
+@end
+
 /// KSCrash 的安装与报告读取
 ///
 /// 为什么用 KSCrash 而不是自己写信号处理器：
@@ -25,6 +57,9 @@
 
 /// 列出报告文件路径，新的在前
 - (NSArray<NSString *> *)reportPaths;
+
+/// 解析一份报告的元信息
+- (KTReportInfo *)infoForReportAtPath:(NSString *)path;
 
 /// 读一份报告的可读文本
 - (NSString *)textForReportAtPath:(NSString *)path;

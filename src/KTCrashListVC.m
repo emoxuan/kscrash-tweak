@@ -90,9 +90,7 @@
         NSString *p = _reports[ip.row];
         NSString *name = p.lastPathComponent;
 
-        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:p error:nil];
-        unsigned long long size = [attrs fileSize];
-        NSDate *date = attrs.fileModificationDate;
+        KTReportInfo *ri = [[KTReporter shared] infoForReportAtPath:p];
 
         NSDateFormatter *f = [NSDateFormatter new];
         f.dateFormat = @"MM-dd HH:mm:ss";
@@ -100,10 +98,24 @@
         cell.textLabel.text = name;
         cell.textLabel.font = [UIFont fontWithName:@"Menlo" size:11] ?: [UIFont systemFontOfSize:11];
         cell.textLabel.textColor = UIColor.labelColor;
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@",
-                                     date ? [f stringFromDate:date] : @"?",
-                                     [NSByteCountFormatter stringFromByteCount:(long long)size
-                                                                    countStyle:NSByteCountFormatterCountStyleFile]];
+
+        NSString *when = ri.date ? [f stringFromDate:ri.date] : @"?";
+        NSString *sizeStr = [NSByteCountFormatter stringFromByteCount:(long long)ri.size
+                                                           countStyle:NSByteCountFormatterCountStyleFile];
+
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@",
+                                     when, sizeStr, ri.summaryText ?: @"?"];
+
+        // 系统终止类报告用橙色标出来，并说明「没有栈」
+        //
+        // 这类报告是下次启动时补写的合成报告 —— 进程被 SIGKILL 时
+        // 自己来不及写东西。用户看到「没有线程栈」不该以为是坏了。
+        if (ri.isTermination) {
+            cell.detailTextLabel.textColor = UIColor.systemOrangeColor;
+        } else {
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        }
+
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     } else {
