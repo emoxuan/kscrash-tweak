@@ -1,49 +1,34 @@
-fix: 内存曲线显示的是本次启动，不是崩溃前
+fix: 报告必须用 reportForID: 读，直接读文件会丢 process/system 段
 
-用户给了新报告，曲线出来了但数据完全不对：
+三份真实报告里，879 是唯一一份真正的崩溃报告（416 KB，41 层栈，
+MachException / EXC_BREAKPOINT / SIGTRAP）。但它的 process 段和 system 段
+都是空的 {} —— 看不到进程名、PID、系统版本、机型。
 
-  0,2.8,3069.2
-  2,14.8,3057.2
-  ...
-  12,16.5,3055.5
+原因查清了：
 
-footprint 只有 3~16 MB —— 这不可能是跑过 60 张 4K 图的进程
-（那个应该 GB 级）。available 恒定 3069 MB 也说明是刚启动的空进程。
+  KSCrash 的 System / ApplicationState / Resource / UserInfo 四个监控
+  把数据写在 sidecar 文件里（Reports/Sidecars/*.ksscr），
+  由各 monitor 的 createStitchedReport 在**读取时**拼进报告。
 
-三个错：
+  拼接发生在 KSCrashReportStoreC.m 的
+  kscrs_readReportAtPath / kscrs_readReportByPathAndID 里
+  （持 g_mutex 的 read → stitch → write-back 序列）。
 
-一、recentLines 读内存缓冲（本次运行）
+  插件原来用 [NSString stringWithContentsOfFile:] 直接读原始 JSON，
+  永远拿不到拼进来的段。
 
-    recentLines 优先用 _buf，那是**本次启动**的采样。
-    termination 报告要看的是上次死之前那次运行的数据。
+  证据：
+    process  dict(0 keys)   ← 需要 sidecar 拼接，空
+    system   dict(0 keys)   ← 需要 sidecar 拼接，空
+    user     dict(3 keys)   ← install 时静态写入，有
+    binary_images list(827) ← 崩溃时直接收集，有
+    crash    dict(2 keys)   ← 崩溃时直接收集，有
 
-    改成新增 linesBeforeLastCrash:，只读 memory-before-*.csv（启动时另存的）。
+  需要拼接的段全空，直接采集的段都在 —— 完全对应。
 
-二、preserve 在 start 之后
-
-    原来顺序是 start → preserve。
-    但 timer 是 DISPATCH_TIME_NOW，可能立刻写一条新采样，
-    于是快照里混进本次运行的数据。
-
-    改成 preserve → start。
-
-三、攒 10 条才刷盘，崩溃时丢最多 18 秒
-
-    原来是每 10 个点（约 20s）把整个缓冲重写一遍。
-    App 被 jetsam 杀掉时，最近这一批全丢 —— 而那恰恰是内存暴涨的时段。
-
-    用户第一次的报告里只有开头几行，就是这个原因。
-
-    改成每条立刻 append + fsync（一行 30 字节，2 秒一次毫无压力）。
-    实测最坏情况：崩在批次刚开始时丢 9 个点 = 18 秒。
-
-四、preserve 后清空 memory.csv
-
-    不清的话新数据接在旧数据后面，而相对秒都从 0 起，
-    曲线会变成「0,2,4...0,2,4...」两段，分不清哪段是哪次。
-
-自测：内存逻辑测试重写为 14 项，覆盖
-  linesBeforeLastCrash 读对文件（含"错误做法读到小数值"的反向验证）
-  preserve/start 顺序（两种顺序各跑一遍对比）
-  逐条 append vs 攒批（算出最坏丢 9 个点 = 18 秒）
-  边界情况
+改法：
+  新增 KTReportIDFromPath()：从 <appName>-report-%016llx.json 解析 reportID。
+  textForReportAtPath: 和 infoForReportAtPath: 都改成走
+  [[KSCrash sharedInstance].reportStore reportForID:]，
+  拿 NSDictionary 再自己转 JSON（PrettyPrinted，便于阅读）。
+  reportID 解析失败或 API 取不到时才退回直接读文件（并记日志）。

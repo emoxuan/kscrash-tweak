@@ -1,4 +1,5 @@
 #import "KTReporter.h"
+#import "KTMemory.h"
 #import "KTLog.h"
 
 // KSCrash 的引入方式要兼容两种情况：
@@ -59,15 +60,7 @@
     // 而 defaultInstallSubfolder 返回 @KSCRS_DEFAULT_REPORTS_FOLDER，
     // 定义是 #define KSCRS_DEFAULT_REPORTS_FOLDER "Reports"
     //
-    // 所以真实路径是：
-    //   <installPath>/Reports/<appName>-report-%016llx.json
-    //
-    // 踩过：把 installPath 设成 <storage>/reports，又去 <storage>/reports 里找文件，
-    // 结果文件实际在 <storage>/reports/Reports/ —— 一个都找不到，
-    // 列表永远显示「还没有崩溃报告」。
-    //
-    // 现在 installPath 用 <storage> 本身，报告目录显式算成 <storage>/Reports。
-    // 这样 tweak.log（在 <storage>）和报告（在 <storage>/Reports）也分层清楚。
+    // 所以真实路径是 <installPath>/Reports/<appName>-report-%016llx.json
     NSString *dir = [[KTLog storageDir] stringByAppendingPathComponent:@"Reports"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
                               withIntermediateDirectories:YES
@@ -85,29 +78,18 @@
     //
     // 前四个捕获「进程自己崩」：信号 / Mach 异常 / C++ / ObjC 异常。
     //
-    // **第五个 Termination 必须要** —— 它负责「进程被系统杀掉」这一类：
-    //   内存超限 (jetsam) / 内存压力 / 过热 / CPU 超限 / 电量过低 / 不明原因
+    // Termination 负责「进程被系统杀掉」：内存超限 / 内存压力 / 过热 /
+    // CPU 超限 / 电量过低 / 不明原因。这类终止进程自己感知不到
+    // （SIGKILL 拦不住），KSCrash 在**下次启动时**读 run context 补写。
     //
-    // 这类终止**进程自己感知不到**（SIGKILL 拦不住），KSCrash 的做法是：
-    //   运行中把状态写进 run context
-    //   → 下次启动时 notifyPostSystemEnable 读上一次的 context
-    //   → 判定是哪种 termination → 补写一份**合成报告**
-    //     （error.type = termination，signal 标成合成的 SIGKILL）
-    //
-    // 不开它的话，内存被杀就只在 previousTerminationReason 里留个原因，
-    // **一份 .ips 都不会有**。实测踩过：
-    //   用 60 张 4K 图把 App 撑爆，重开后只有 tweak.log 写了「内存压力被杀」，
-    //   报告列表是空的。
-    //
-    // 不开 Resource（1<<12）—— 那个是周期采样内存/CPU/热量的快照，
-    // 注入到别人 App 里没必要。Termination 只在启动时判一次，开销可忽略。
+    // System / ApplicationState / UserInfo / Resource 属于
+    // KSCrashMonitorTypeRequired —— 无论传什么都强制加上。
     cfg.monitors = KSCrashMonitorTypeSignal
                  | KSCrashMonitorTypeMachException
                  | KSCrashMonitorTypeCPPException
                  | KSCrashMonitorTypeNSException
                  | KSCrashMonitorTypeTermination;
 
-    // 报告里带上宿主 App 的身份，一份目录里混着多个 App 的崩溃时能区分
     NSString *hostName = [NSBundle mainBundle].infoDictionary[@"CFBundleName"] ?: @"?";
     NSString *hostVer  = [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
     NSString *hostBid  = [NSBundle mainBundle].bundleIdentifier ?: @"?";
@@ -117,17 +99,9 @@
         @"kscrash_tweak_host_bundle": hostBid,
     };
 
-    // installPath 用 storageDir 本身（<storage>），不要用 reportDir。
-    // KSCrash 会自己再拼 /Reports —— 见上面 reportDir 的说明。
     cfg.installPath = [KTLog storageDir];
-
-    // 保留最近 30 份，超了按策略清理
     cfg.reportStoreConfiguration.maxReportCount = 30;
-
-    // 崩溃前的 NSLog 也塞进报告
     cfg.addConsoleLogToReport = YES;
-
-    // Swift async 栈（宿主是 Swift App 时有用）
     cfg.enableSwiftAsyncStackTraces = YES;
 
     NSError *err = nil;
@@ -154,19 +128,8 @@
     NSArray *names = [fm contentsOfDirectoryAtPath:dir error:nil];
     if (!names) return @[];
 
-    // ⚠️ KSCrash 写的报告后缀是 **.json**，不是 .ips
-    //
-    // 文件名格式（KSCrashReportStoreC.m 里写死的）：
-    //   <appName>-report-%016llx.json
-    //
-    // 踩过：一开始只找 .ips，结果报告目录里明明有文件，
-    // 列表却永远显示「还没有崩溃报告」—— 一个都没匹配上。
-    //
-    // .ips 是 Apple 系统崩溃日志的后缀（/var/mobile/Library/Logs/CrashReporter/），
-    // KSCrash 用自己的 .json。两者格式也不同：
-    //   .ips  = 第 1 行元数据 + 第 2 行起报告（两段）
-    //   .json = 单段完整 JSON（直接能解析）
-    // 所以两种都收，解析时也都要兼容。
+    // KSCrash 的报告后缀是 .json（文件名 <appName>-report-%016llx.json）。
+    // .ips 是 Apple 系统日志的后缀，两种都收以防混放。
     NSMutableArray *ips = [NSMutableArray array];
     for (NSString *n in names) {
         NSString *ext = n.pathExtension.lowercaseString;
@@ -175,7 +138,6 @@
         }
     }
 
-    // 按修改时间倒序，新的在前
     [ips sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
         NSDate *da = [fm attributesOfItemAtPath:a error:nil].fileModificationDate ?: [NSDate distantPast];
         NSDate *db = [fm attributesOfItemAtPath:b error:nil].fileModificationDate ?: [NSDate distantPast];
@@ -184,13 +146,56 @@
     return ips;
 }
 
+/// 从文件名解析 reportID
+///
+/// 文件名格式：<appName>-report-%016llx.json
+/// 例：BugBox-report-18edc03e2da01860.json → 0x18edc03e2da01860
+static int64_t KTReportIDFromPath(NSString *path) {
+    NSString *name = path.lastPathComponent.stringByDeletingPathExtension;
+    NSRange r = [name rangeOfString:@"-report-" options:NSBackwardsSearch];
+    if (r.location == NSNotFound) return 0;
+    NSString *hex = [name substringFromIndex:NSMaxRange(r)];
+    unsigned long long v = 0;
+    if (![[NSScanner scannerWithString:hex] scanHexLongLong:&v]) return 0;
+    return (int64_t)v;
+}
+
 - (NSString *)textForReportAtPath:(NSString *)path {
-    // .ips 第一行是 JSON 元数据，后面是正文。
-    // 原样给出 —— Apple 和 Xcode 都能解析，自己改格式反而丢信息。
+    // ⚠️ 必须用 KSCrash 的 API 读，**不能直接 [NSString stringWithContentsOfFile:]**
+    //
+    // 原因：KSCrash 有一批「sidecar」文件（<storage>/Reports/Sidecars/...ksscr），
+    // System / ApplicationState / Resource / UserInfo 这些监控的数据都存在那里，
+    // 由 monitor 的 createStitchedReport 在**读取时**拼进报告。
+    //
+    // 拼接发生在 kscrs_readReportAtPath / kscrs_readReportByPathAndID 里
+    // （KSCrashReportStoreC.m，持有 g_mutex 的 read → stitch → write-back 序列）。
+    //
+    // 直接读文件拿到的是**未拼接的原始 JSON** —— 实测踩过：
+    //   报告里 process 段和 system 段是空的 {}，
+    //   看不到进程名、PID、系统版本、机型。
+    //
+    // 用 reportForID: 走 KSCrash 自己的读路径，才能拿到完整报告。
+    int64_t rid = KTReportIDFromPath(path);
+    if (rid > 0 && _installed) {
+        KSCrashReportDictionary *rep =
+            [[KSCrash sharedInstance].reportStore reportForID:(KSCrashReportID)rid];
+        if (rep && rep.value) {
+            NSData *json = [NSJSONSerialization dataWithJSONObject:rep.value
+                                                           options:NSJSONWritingPrettyPrinted
+                                                             error:nil];
+            if (json) {
+                NSString *s = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+                if (s.length) return s;
+            }
+        }
+        [[KTLog shared] warn:@"reportForID:%lld 拿不到，退回读原始文件", (long long)rid];
+    }
+
+    // 兜底：直接读文件（可能缺 sidecar 拼进来的段）
     NSString *s = [NSString stringWithContentsOfFile:path
                                             encoding:NSUTF8StringEncoding
                                                error:nil];
-    return s ?: @"（读取失败）";
+    return s.length ? s : @"（读取失败）";
 }
 
 // MARK: - 报告元信息
@@ -203,46 +208,45 @@
     info.size = [attrs fileSize];
     info.date = attrs.fileModificationDate;
 
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data) return info;
+    // 同样用 API 读，理由见 textForReportAtPath
+    int64_t rid = KTReportIDFromPath(path);
+    NSDictionary *dict = nil;
 
-    // 两种格式都要兼容：
-    //
-    //   1. KSCrash 自己的 .json —— **单段完整 JSON**，直接解析整个文件
-    //   2. Apple 的 .ips —— **两段式**：
-    //        第 1 行元数据（bug_type / app_name / timestamp）
-    //        第 2 行起是真正报告（crash / threads / system）
-    //
-    // ⚠️ 踩过的错（第一版）：写成「逐行累加到能解析为止，第一次成功就 break」。
-    // .ips 第一行元数据本身就是合法 JSON → 第一轮就 break →
-    // 拿到元数据字典（没有 crash 段）→ typeText 永远空，列表显示 "?"。
-    //
-    // 正确做法：**逐行单独解析**，只认含 "crash" 的那一行。
-    // 对 .json 来说，整个文件就是一行，也自然走同一条路径。
-    //
-    // 只读前 256 KB —— 报告头部足够；几 MB 的线程栈不必全读进内存。
-    NSUInteger len = MIN(data.length, 256 * 1024);
-    NSString *head = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, len)]
-                                           encoding:NSUTF8StringEncoding];
-    if (!head) return info;
-
-    for (NSString *raw in [head componentsSeparatedByString:@"\n"]) {
-        NSString *line = [raw stringByTrimmingCharactersInSet:
-                          NSCharacterSet.whitespaceCharacterSet];
-        if (line.length < 8) continue;
-        if (![line hasPrefix:@"{"]) continue;
-
-        NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
-        id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-        if (![obj isKindOfClass:NSDictionary.class]) continue;
-
-        NSDictionary *dict = (NSDictionary *)obj;
-        if (![dict[@"crash"] isKindOfClass:NSDictionary.class]) continue;
-
-        [self extract:info from:dict];
-        break;
+    if (rid > 0 && _installed) {
+        KSCrashReportDictionary *rep =
+            [[KSCrash sharedInstance].reportStore reportForID:(KSCrashReportID)rid];
+        if ([rep.value isKindOfClass:NSDictionary.class]) {
+            dict = rep.value;
+        }
     }
 
+    if (!dict) {
+        // 兜底解析：读文件，逐行找含 crash 段的那一行
+        //
+        // .ips 是两段式（第 1 行元数据 + 第 2 行起报告），
+        // KSCrash 的 .json 是单段完整 JSON。
+        // 所以必须逐行**单独**解析，只认含 crash 的那行 ——
+        // 不能「累加到能解析就 break」，否则会在元数据行就跳出。
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (data.length) {
+            NSUInteger len = MIN(data.length, 256 * 1024);
+            NSString *head = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, len)]
+                                                   encoding:NSUTF8StringEncoding];
+            for (NSString *raw in [head componentsSeparatedByString:@"\n"]) {
+                NSString *line = [raw stringByTrimmingCharactersInSet:
+                                  NSCharacterSet.whitespaceCharacterSet];
+                if (line.length < 8 || ![line hasPrefix:@"{"]) continue;
+                id obj = [NSJSONSerialization JSONObjectWithData:
+                          [line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                if (![obj isKindOfClass:NSDictionary.class]) continue;
+                if (![((NSDictionary *)obj)[@"crash"] isKindOfClass:NSDictionary.class]) continue;
+                dict = obj;
+                break;
+            }
+        }
+    }
+
+    if (dict) [self extract:info from:dict];
     return info;
 }
 
@@ -266,8 +270,7 @@
     // 它是**下次启动时合成的** —— 进程被 SIGKILL 时自己来不及写东西。
     // 所以没有线程栈，只有终止原因。
     //
-    // 老版本 KSCrash（2.5.x 及更早）用的是 "memory_termination"，
-    // 现在保留读取兼容，否则看历史报告会显示不出来。
+    // 老版本 KSCrash（2.5.x 及更早）用 "memory_termination"，一并兼容。
     NSString *lt = info.typeText.lowercaseString;
     if ([lt isEqualToString:@"termination"] || [lt isEqualToString:@"memory_termination"]) {
         info.isTermination = YES;
@@ -281,9 +284,9 @@
 }
 
 - (NSString *)humanTermination:(NSString *)raw {
-    // 这些字符串来自 KSCrash 的 kstermination_reasonToString()，
-    // 一共 13 个，直接精确匹配比 containsString 可靠 ——
-    // containsString 会被 "memory_limit" / "memory_pressure" 这类前缀相同的值串掉。
+    // 这些字符串来自 KSCrash 的 kstermination_reasonToString()，共 13 个。
+    // 用精确查表而不是 containsString —— 后者会被
+    // "memory_limit" / "memory_pressure" 这种同前缀的值串掉。
     static NSDictionary<NSString *, NSString *> *map;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -318,8 +321,6 @@
 - (NSString *)previousTerminationText {
     if (!_installed) return @"未知（KSCrash 未安装）";
 
-    // 用 rawValue 判断，不用 case 名 ——
-    // C 头里是 KSTerminationReasonCPU，Swift 自动改名不一定产出 .cpu
     switch ([KSCrash sharedInstance].previousTerminationReason) {
         case 0:  return @"正常退出";
         case 1:  return @"正常退出";
@@ -342,7 +343,6 @@
 
 - (void)deleteAllReports {
     [[KSCrash sharedInstance].reportStore deleteAllReports];
-    // 顺便清掉目录里可能残留的 .ips（KSCrash 只管自己的 store）
     for (NSString *p in [self reportPaths]) {
         [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
     }
