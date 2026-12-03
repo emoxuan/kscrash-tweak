@@ -1,34 +1,56 @@
-fix: .ips 是两段 JSON，解析器在第一行元数据就 break 了
+fix: 报告后缀是 .json 不是 .ips，且 KSCrash 会自己拼 /Reports 子目录
 
-症状：
-  报告列表里每一条的类型都显示 "?"，
-  termination 报告也不标橙色、不显示「无栈（系统终止）」。
+用户实测：注入了插件，生成 60 张 4K 图后被内存杀掉，
+tweak.log 写了「内存压力被杀」但**报告列表是空的**。
 
-原因（我自己用 Python 复现确认了）：
-  .ips 的格式是**两段 JSON**：
-    第 1 行 = 元数据（bug_type / app_name / timestamp / os_version）
-    第 2 行起 = 真正的报告（crash / threads / system）
+一条链上三个错，逐个查出来的：
 
-  我的解析是「逐行累加，凑到能解析为止，第一次成功就 break」。
-  第一行元数据**本来就是合法 JSON** → 第一轮就 break →
-  拿到的是元数据字典，里面根本没有 crash 段 →
-  typeText 永远是空，列表显示 "?"。
+一、Termination 监控根本没开（上一版已修）
 
-改法：
-  逐行**单独**解析，只认「含 crash 段」的那一行，找到就 extract 再 break。
-  顺带把读取上限从 64KB 提到 256KB（大报告的 crash 段可能靠后）。
+    cfg.monitors 里只有 signal/mach/cpp/ns 四个。
+    内存被杀属于 termination 类，进程自己感知不到（SIGKILL 拦不住），
+    必须靠 KSCrash 在**下次启动时**读 run context 补写合成报告。
+    不开就只在 previousTerminationReason 留个原因，.ips 一份都没有。
 
-同时修的两处：
+二、报告后缀是 .json，不是 .ips
 
-humanTermination
-  原来用 containsString 判断，"memory_limit" 和 "memory_pressure"
-  前缀相同会串掉（先命中 limit 分支）。
-  改成按 KSCrash 的 kstermination_reasonToString() 的 13 个精确字符串查表。
+    KSCrashReportStoreC.m 里写死的文件名格式：
+      <appName>-report-%016llx.json
 
-typeText 兼容老版本
-  KSCrash 2.5.x 及更早用 "memory_termination"，
-  2.6 改成 "termination"。两个都认，否则历史报告显示不出来。
+    reportPaths 只找 .ips → 一个都匹配不上 → 列表永远「还没有崩溃报告」。
+    .ips 是 Apple 系统崩溃日志的后缀，KSCrash 用自己的 .json。
+    两种都收（格式不同，解析时都要兼容）。
 
-验证方法：
-  用 Python 复现原逻辑 + 修正逻辑，跑真实 .ips 格式样本，
-  确认原逻辑读不到 crash 段、修正后能读到。
+三、KSCrash 会自己再拼一层 /Reports
+
+    KSCrash.m 里：
+      reportsPath = [installPath stringByAppendingPathComponent:
+                        [KSCrashReportStore defaultInstallSubfolder]]
+    而 defaultInstallSubfolder 返回 KSCRS_DEFAULT_REPORTS_FOLDER，
+    定义是 #define KSCRS_DEFAULT_REPORTS_FOLDER "Reports"
+
+    所以真实路径是 <installPath>/Reports/<name>.json。
+    我之前把 installPath 设成 <storage>/reports，又去同一个目录找文件，
+    实际文件在 <storage>/reports/Reports/ —— 自然是空的。
+
+    现在 installPath 用 <storage> 本身，reportDir 显式算成 <storage>/Reports。
+    tweak.log 在 <storage>，报告在 <storage>/Reports，分层也清楚。
+
+四、顺带修的两个解析问题
+
+    .ips 是两段式（第 1 行元数据 + 第 2 行起报告），
+    原来的解析「累加到能解析就 break」在元数据行就跳出了，
+    永远读不到 crash 段 → 列表所有类型显示 "?"。
+    改成逐行单独解析，只认含 crash 的那一行。
+
+    humanTermination 用 containsString，"memory_limit" 和 "memory_pressure"
+    前缀相同会串掉。改成按 kstermination_reasonToString() 的 13 个精确值查表，
+    并兼容老版 KSCrash 的 "memory_termination"。
+
+自测：
+  写了 _scripts/test_parse_logic.py，把 ObjC 的解析逻辑一比一复刻成 Python，
+  用真实格式样本对拍 —— 27 项全通过（后缀识别 / 两段式 .ips / 单段 .json /
+  13 个终止原因 / 空文件与垃圾输入等边界）。
+
+BugBox 侧同步：
+  DeviceView 的报告目录、后缀都跟着改，否则它数出来永远是 0。

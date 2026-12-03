@@ -51,8 +51,24 @@
 - (NSString *)installError { return _installError; }
 
 - (NSString *)reportDir {
-    // 和 tweak.log 放同一层，方便一起导出
-    NSString *dir = [[KTLog storageDir] stringByAppendingPathComponent:@"reports"];
+    // ⚠️ 关键：KSCrash 会自己再拼一层 "Reports"
+    //
+    // 源码里（KSCrash.m）：
+    //   reportsPath = [installPath stringByAppendingPathComponent:
+    //                     [KSCrashReportStore defaultInstallSubfolder]];
+    // 而 defaultInstallSubfolder 返回 @KSCRS_DEFAULT_REPORTS_FOLDER，
+    // 定义是 #define KSCRS_DEFAULT_REPORTS_FOLDER "Reports"
+    //
+    // 所以真实路径是：
+    //   <installPath>/Reports/<appName>-report-%016llx.json
+    //
+    // 踩过：把 installPath 设成 <storage>/reports，又去 <storage>/reports 里找文件，
+    // 结果文件实际在 <storage>/reports/Reports/ —— 一个都找不到，
+    // 列表永远显示「还没有崩溃报告」。
+    //
+    // 现在 installPath 用 <storage> 本身，报告目录显式算成 <storage>/Reports。
+    // 这样 tweak.log（在 <storage>）和报告（在 <storage>/Reports）也分层清楚。
+    NSString *dir = [[KTLog storageDir] stringByAppendingPathComponent:@"Reports"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
                               withIntermediateDirectories:YES
                                                attributes:nil
@@ -101,7 +117,9 @@
         @"kscrash_tweak_host_bundle": hostBid,
     };
 
-    cfg.installPath = [self reportDir];
+    // installPath 用 storageDir 本身（<storage>），不要用 reportDir。
+    // KSCrash 会自己再拼 /Reports —— 见上面 reportDir 的说明。
+    cfg.installPath = [KTLog storageDir];
 
     // 保留最近 30 份，超了按策略清理
     cfg.reportStoreConfiguration.maxReportCount = 30;
@@ -136,9 +154,23 @@
     NSArray *names = [fm contentsOfDirectoryAtPath:dir error:nil];
     if (!names) return @[];
 
+    // ⚠️ KSCrash 写的报告后缀是 **.json**，不是 .ips
+    //
+    // 文件名格式（KSCrashReportStoreC.m 里写死的）：
+    //   <appName>-report-%016llx.json
+    //
+    // 踩过：一开始只找 .ips，结果报告目录里明明有文件，
+    // 列表却永远显示「还没有崩溃报告」—— 一个都没匹配上。
+    //
+    // .ips 是 Apple 系统崩溃日志的后缀（/var/mobile/Library/Logs/CrashReporter/），
+    // KSCrash 用自己的 .json。两者格式也不同：
+    //   .ips  = 第 1 行元数据 + 第 2 行起报告（两段）
+    //   .json = 单段完整 JSON（直接能解析）
+    // 所以两种都收，解析时也都要兼容。
     NSMutableArray *ips = [NSMutableArray array];
     for (NSString *n in names) {
-        if ([n.pathExtension.lowercaseString isEqualToString:@"ips"]) {
+        NSString *ext = n.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"ips"] || [ext isEqualToString:@"json"]) {
             [ips addObject:[dir stringByAppendingPathComponent:n]];
         }
     }
@@ -174,18 +206,21 @@
     NSData *data = [NSData dataWithContentsOfFile:path];
     if (!data) return info;
 
-    // .ips 的格式是**两段 JSON**：
-    //   第 1 行 = 元数据（Apple 规范，含 bug_type / app_name / timestamp）
-    //   第 2 行起 = 真正的报告（含 crash / threads / system）
+    // 两种格式都要兼容：
     //
-    // 所以必须**逐行单独解析**，挑出含 "crash" 的那一行。
+    //   1. KSCrash 自己的 .json —— **单段完整 JSON**，直接解析整个文件
+    //   2. Apple 的 .ips —— **两段式**：
+    //        第 1 行元数据（bug_type / app_name / timestamp）
+    //        第 2 行起是真正报告（crash / threads / system）
     //
-    // ⚠️ 踩过的错：之前是「逐行累加到能解析为止，第一次成功就 break」——
-    // 第一行元数据本身就是合法 JSON，于是第一轮就 break 了，
-    // 拿到的是元数据字典，里面没有 crash 段，typeText 永远是空。
-    // 表现：报告列表所有条目的类型都显示 "?"。
+    // ⚠️ 踩过的错（第一版）：写成「逐行累加到能解析为止，第一次成功就 break」。
+    // .ips 第一行元数据本身就是合法 JSON → 第一轮就 break →
+    // 拿到元数据字典（没有 crash 段）→ typeText 永远空，列表显示 "?"。
     //
-    // 只读前 256 KB —— 报告头部足够，超大报告（几 MB 的线程栈）不用全读。
+    // 正确做法：**逐行单独解析**，只认含 "crash" 的那一行。
+    // 对 .json 来说，整个文件就是一行，也自然走同一条路径。
+    //
+    // 只读前 256 KB —— 报告头部足够；几 MB 的线程栈不必全读进内存。
     NSUInteger len = MIN(data.length, 256 * 1024);
     NSString *head = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, len)]
                                            encoding:NSUTF8StringEncoding];
@@ -194,7 +229,6 @@
     for (NSString *raw in [head componentsSeparatedByString:@"\n"]) {
         NSString *line = [raw stringByTrimmingCharactersInSet:
                           NSCharacterSet.whitespaceCharacterSet];
-        // 快速跳过：报告正文一定是 JSON 对象
         if (line.length < 8) continue;
         if (![line hasPrefix:@"{"]) continue;
 
@@ -202,7 +236,6 @@
         id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
         if (![obj isKindOfClass:NSDictionary.class]) continue;
 
-        // 只认带 crash 段的那一行
         NSDictionary *dict = (NSDictionary *)obj;
         if (![dict[@"crash"] isKindOfClass:NSDictionary.class]) continue;
 

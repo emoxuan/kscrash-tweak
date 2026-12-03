@@ -61,7 +61,7 @@
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
     if (s == 0) {
         return [NSString stringWithFormat:
-                @"共 %lu 份 · 上次终止：%@\n目录：%@",
+                @"共 %lu 份 · 上次终止：%@\n%@",
                 (unsigned long)_reports.count,
                 [[KTReporter shared] previousTerminationText],
                 [[KTReporter shared] reportDir]];
