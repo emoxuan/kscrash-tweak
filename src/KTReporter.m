@@ -174,26 +174,40 @@
     NSData *data = [NSData dataWithContentsOfFile:path];
     if (!data) return info;
 
-    // .ips = 第一行元数据 JSON + 正文 JSON
-    // 只解析前 64 KB，头部信息足够
-    NSUInteger len = MIN(data.length, 64 * 1024);
+    // .ips 的格式是**两段 JSON**：
+    //   第 1 行 = 元数据（Apple 规范，含 bug_type / app_name / timestamp）
+    //   第 2 行起 = 真正的报告（含 crash / threads / system）
+    //
+    // 所以必须**逐行单独解析**，挑出含 "crash" 的那一行。
+    //
+    // ⚠️ 踩过的错：之前是「逐行累加到能解析为止，第一次成功就 break」——
+    // 第一行元数据本身就是合法 JSON，于是第一轮就 break 了，
+    // 拿到的是元数据字典，里面没有 crash 段，typeText 永远是空。
+    // 表现：报告列表所有条目的类型都显示 "?"。
+    //
+    // 只读前 256 KB —— 报告头部足够，超大报告（几 MB 的线程栈）不用全读。
+    NSUInteger len = MIN(data.length, 256 * 1024);
     NSString *head = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, len)]
                                            encoding:NSUTF8StringEncoding];
     if (!head) return info;
 
-    NSArray *lines = [head componentsSeparatedByString:@"\n"];
-    NSMutableString *json = [NSMutableString string];
-    for (NSString *l in lines) {
-        [json appendString:l];
-        // 拼到能解析为止（.ips 的正文是一整行，可能被截断）
-        NSData *d = [json dataUsingEncoding:NSUTF8StringEncoding];
+    for (NSString *raw in [head componentsSeparatedByString:@"\n"]) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:
+                          NSCharacterSet.whitespaceCharacterSet];
+        // 快速跳过：报告正文一定是 JSON 对象
+        if (line.length < 8) continue;
+        if (![line hasPrefix:@"{"]) continue;
+
+        NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
         id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-        if ([obj isKindOfClass:NSDictionary.class]) {
-            [self extract:info from:(NSDictionary *)obj];
-            break;
-        }
-        [json appendString:@"\n"];
-        if (json.length > 60000) break;
+        if (![obj isKindOfClass:NSDictionary.class]) continue;
+
+        // 只认带 crash 段的那一行
+        NSDictionary *dict = (NSDictionary *)obj;
+        if (![dict[@"crash"] isKindOfClass:NSDictionary.class]) continue;
+
+        [self extract:info from:dict];
+        break;
     }
 
     return info;
@@ -218,7 +232,11 @@
     // termination 报告：error.type == "termination"
     // 它是**下次启动时合成的** —— 进程被 SIGKILL 时自己来不及写东西。
     // 所以没有线程栈，只有终止原因。
-    if ([info.typeText.lowercaseString isEqualToString:@"termination"]) {
+    //
+    // 老版本 KSCrash（2.5.x 及更早）用的是 "memory_termination"，
+    // 现在保留读取兼容，否则看历史报告会显示不出来。
+    NSString *lt = info.typeText.lowercaseString;
+    if ([lt isEqualToString:@"termination"] || [lt isEqualToString:@"memory_termination"]) {
         info.isTermination = YES;
         id reason = error[@"termination_reason"] ?: error[@"reason"];
         if ([reason isKindOfClass:NSString.class]) {
@@ -230,18 +248,32 @@
 }
 
 - (NSString *)humanTermination:(NSString *)raw {
-    NSString *r = raw.lowercaseString;
-    if ([r containsString:@"memorylimit"] || [r containsString:@"memory_limit"]) {
-        return @"内存超限被杀";
-    }
-    if ([r containsString:@"memorypressure"] || [r containsString:@"memory_pressure"]) {
-        return @"内存压力被杀";
-    }
-    if ([r containsString:@"thermal"]) return @"过热被杀";
-    if ([r containsString:@"cpu"])     return @"CPU 超限被杀";
-    if ([r containsString:@"battery"]) return @"电量过低";
-    if ([r containsString:@"unexplained"]) return @"不明原因终止";
-    return raw;
+    // 这些字符串来自 KSCrash 的 kstermination_reasonToString()，
+    // 一共 13 个，直接精确匹配比 containsString 可靠 ——
+    // containsString 会被 "memory_limit" / "memory_pressure" 这类前缀相同的值串掉。
+    static NSDictionary<NSString *, NSString *> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"clean":           @"正常退出",
+            @"crash":           @"崩溃",
+            @"hang":            @"卡死（看门狗）",
+            @"first_launch":    @"首次启动",
+            @"low_battery":     @"电量过低",
+            @"memory_limit":    @"内存超限被杀",
+            @"memory_pressure": @"内存压力被杀",
+            @"thermal":         @"过热被杀",
+            @"cpu":             @"CPU 超限被杀",
+            @"os_upgrade":      @"系统升级后",
+            @"app_upgrade":     @"App 升级后",
+            @"reboot":          @"设备重启",
+            @"unexplained":     @"不明原因终止",
+            @"none":            @"未知",
+        };
+    });
+
+    NSString *hit = map[raw.lowercaseString];
+    return hit ?: raw;
 }
 
 // MARK: - 状态

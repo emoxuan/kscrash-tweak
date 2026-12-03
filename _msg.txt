@@ -1,14 +1,34 @@
-fix: 重写 KTReporter.m 时漏了 KSCrash 的 import 块
+fix: .ips 是两段 JSON，解析器在第一行元数据就 break 了
 
-错误：
-  KTReporter.m:53:5: error: use of undeclared identifier 'KSCrashConfiguration'
-  use of undeclared identifier 'KSCrashMonitorTypeSignal'
-  ...
+症状：
+  报告列表里每一条的类型都显示 "?"，
+  termination 报告也不标橙色、不显示「无栈（系统终止）」。
 
-原因：
-  上一版我把整个文件重写了一遍（加 KTReportInfo + termination 解析），
-  但只保留了 KTReporter.h / KTLog.h 两行 import，
-  忘了 KSCrash 那段 #if __has_include 的头文件引入。
+原因（我自己用 Python 复现确认了）：
+  .ips 的格式是**两段 JSON**：
+    第 1 行 = 元数据（bug_type / app_name / timestamp / os_version）
+    第 2 行起 = 真正的报告（crash / threads / system）
 
-教训：整文件重写时，开头那段条件编译的 import 最容易漏 ——
-  它不在逻辑里，读代码时容易一眼扫过去。
+  我的解析是「逐行累加，凑到能解析为止，第一次成功就 break」。
+  第一行元数据**本来就是合法 JSON** → 第一轮就 break →
+  拿到的是元数据字典，里面根本没有 crash 段 →
+  typeText 永远是空，列表显示 "?"。
+
+改法：
+  逐行**单独**解析，只认「含 crash 段」的那一行，找到就 extract 再 break。
+  顺带把读取上限从 64KB 提到 256KB（大报告的 crash 段可能靠后）。
+
+同时修的两处：
+
+humanTermination
+  原来用 containsString 判断，"memory_limit" 和 "memory_pressure"
+  前缀相同会串掉（先命中 limit 分支）。
+  改成按 KSCrash 的 kstermination_reasonToString() 的 13 个精确字符串查表。
+
+typeText 兼容老版本
+  KSCrash 2.5.x 及更早用 "memory_termination"，
+  2.6 改成 "termination"。两个都认，否则历史报告显示不出来。
+
+验证方法：
+  用 Python 复现原逻辑 + 修正逻辑，跑真实 .ips 格式样本，
+  确认原逻辑读不到 crash 段、修正后能读到。
