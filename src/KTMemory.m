@@ -100,7 +100,41 @@
     });
     dispatch_resume(_timer);
 
-    [[KTLog shared] log:@"内存心跳已启动（2s，逐条追加落盘）"];
+    // 每次启动写一条分隔线
+    //
+    // ⚠️ 踩过：memory.csv 是跨启动**累加**的。
+    //   只有「上次是内存相关终止」时才调 preserveForCurrentRun 清空，
+    //   正常退出时不清 —— 于是新数据接在旧数据后面。
+    //   而相对秒都从 0 起，读出来是「...58 秒, 0, 2, 4...」，
+    //   看着像一段异常回退的曲线，分不清哪段是哪次运行。
+    //
+    //   实测：用户给的报告里就是两段拼一起
+    //     （段1 0~58s 峰值 28.9 MB，段2 0~306s 峰值 1983 MB）。
+    //
+    // 加一条 `#run <启动时间戳>` 标记，解析时就能切段。
+    NSString *stamp = [NSString stringWithFormat:@"#run %.0f\n",
+                       [NSDate date].timeIntervalSince1970];
+    NSString *path = [self csvPath];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    if (![fm fileExistsAtPath:path]) {
+        NSString *header = @"sec,footprint_mb,available_mb\n";
+        [header writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+
+    NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (h) {
+        @try {
+            [h seekToEndOfFile];
+            [h writeData:[stamp dataUsingEncoding:NSUTF8StringEncoding]];
+            fsync(h.fileDescriptor);
+        } @catch (NSException *e) {
+        } @finally {
+            [h closeFile];
+        }
+    }
+
+    [[KTLog shared] log:@"内存心跳已启动（2s，逐条追加落盘，带 run 分隔）"];
 }
 
 - (void)stop {
@@ -199,24 +233,65 @@
                 path.lastPathComponent ?: @"memory.csv"];
     }
 
-    // 去掉表头
-    NSMutableArray *rows = [NSMutableArray array];
+    // 按 `#run <ts>` 切段，只取最后一段
+    //
+    // 为什么要切：memory.csv 跨启动累加，只有上次是内存终止时才清空。
+    // 正常退出后再崩，文件里会留着上一次运行的采样，
+    // 而相对秒都从 0 起 —— 不切段的话曲线会「回到 0 再涨」，
+    // 看着像数据错乱。实测报告里就是两段拼在一起。
+    NSMutableArray<NSMutableArray<NSString *> *> *runs = [NSMutableArray array];
+    NSMutableArray<NSString *> *cur = [NSMutableArray array];
+    NSMutableArray<NSString *> *runStamps = [NSMutableArray array];
+
     for (NSString *l in [disk componentsSeparatedByString:@"\n"]) {
         NSString *t = [l stringByTrimmingCharactersInSet:
                        NSCharacterSet.whitespaceCharacterSet];
         if (t.length == 0) continue;
-        if ([t hasPrefix:@"sec,"]) continue;
-        [rows addObject:t];
-    }
 
+        if ([t hasPrefix:@"#run"]) {
+            if (cur.count > 0) {
+                [runs addObject:cur];
+                cur = [NSMutableArray array];
+            }
+            [runStamps addObject:[t stringByReplacingOccurrencesOfString:@"#run "
+                                                              withString:@""]];
+            continue;
+        }
+        if ([t hasPrefix:@"sec,"]) continue;
+        [cur addObject:t];
+    }
+    if (cur.count > 0) [runs addObject:cur];
+
+    NSArray<NSString *> *rows = runs.count ? runs.lastObject : @[];
     if (rows.count == 0) return @"（文件里没有采样点）";
 
     NSInteger n = MIN((NSInteger)count, (NSInteger)rows.count);
     NSArray *tail = [rows subarrayWithRange:NSMakeRange(rows.count - n, n)];
 
-    NSString *head = [NSString stringWithFormat:
-                      @"来源：%@（共 %lu 个采样点，显示最后 %ld 个）\n",
-                      path.lastPathComponent, (unsigned long)rows.count, (long)n];
+    NSMutableString *head = [NSMutableString string];
+    [head appendFormat:@"来源：%@（本次运行 %lu 个采样点，显示最后 %ld 个）\n",
+     path.lastPathComponent, (unsigned long)rows.count, (long)n];
+
+    if (runs.count > 1) {
+        // 说明文件里还留着历史运行的数据，提示一下
+        [head appendFormat:@"（文件里共 %lu 段运行记录，只显示最后一段）\n",
+         (unsigned long)runs.count];
+    }
+
+    // 报告峰值 —— 这是使用者最关心的数字
+    double peak = 0;
+    double lastT = 0;
+    for (NSString *r in rows) {
+        NSArray *p = [r componentsSeparatedByString:@","];
+        if (p.count >= 3) {
+            double fp = [p[1] doubleValue];
+            if (fp > peak) peak = fp;
+            lastT = [p[0] doubleValue];
+        }
+    }
+
+    [head appendFormat:@"峰值 %.1f MB（持续 %.0f 秒）\n", peak, lastT];
+    [head appendString:@"\n"];
 
     return [head stringByAppendingString:[tail componentsJoinedByString:@"\n"]];
 }
